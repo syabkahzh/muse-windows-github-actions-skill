@@ -189,12 +189,21 @@ jobs:
           # cmake/static.cmake find_package(CURL)). Provision curl via the
           # runner image's vcpkg, then configure through its toolchain.
           $toolchain = ''
-          $vcpkgCmd = Get-Command vcpkg -ErrorAction SilentlyContinue
-          if ($vcpkgCmd -and $env:VCPKG_ROOT) {
-            "vcpkg=$($vcpkgCmd.Source) root=$env:VCPKG_ROOT"
-            vcpkg install curl:x64-windows 2>&1 | Tee-Object -FilePath pikachu-vcpkg.log
+          $vcpkgRoot = $env:VCPKG_ROOT
+          $vcpkgExe = $null
+          foreach ($cand in @(
+            $(if ($vcpkgRoot) { Join-Path $vcpkgRoot 'vcpkg.exe' }),
+            'C:\vcpkg\vcpkg.exe',
+            (Get-Command vcpkg -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
+          )) {
+            if ($cand -and (Test-Path $cand)) { $vcpkgExe = $cand; break }
+          }
+          "vcpkg_root_env=$vcpkgRoot vcpkg_exe=$vcpkgExe" | Out-File -Append -Encoding utf8 summary.txt
+          if ($vcpkgExe) {
+            $vcpkgRoot = Split-Path $vcpkgExe
+            & $vcpkgExe install curl:x64-windows 2>&1 | Tee-Object -FilePath pikachu-vcpkg.log
             "vcpkg_exit=$LASTEXITCODE"
-            if ($LASTEXITCODE -eq 0) { $toolchain = "$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" }
+            if ($LASTEXITCODE -eq 0) { $toolchain = Join-Path $vcpkgRoot 'scripts/buildsystems/vcpkg.cmake' }
           } else {
             "vcpkg=unavailable on this runner; configuring without toolchain (expected curl failure)"
           }
