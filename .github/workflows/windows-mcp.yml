@@ -1,0 +1,226 @@
+name: Windows MCP smoke and agent probe
+
+# Constrained workflow dispatched by the Mac-hosted win-mcp broker
+# (and manually via workflow_dispatch). Modes are enums, never free-form
+# shell: the broker validates inputs again server-side, and this file
+# never interpolates `task` into script text (env var only), so a task
+# string cannot become code. Secrets are read only from repo secrets and
+# only for the opencode-run step, which skips cleanly when unset.
+# Runners are ephemeral windows-latest: no SSH/RDP, nothing persists
+# except the uploaded artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      smoke_mode:
+        description: Constrained smoke/agent mode
+        required: true
+        default: specs
+        type: choice
+        options:
+          - specs
+          - buildtools
+          - opencode-install
+          - opencode-run
+          - pikachu-probe
+      task:
+        description: Optional bounded task text for agent modes (no credentials)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# Serialize broker dispatches so queued smoke runs never pile up.
+concurrency:
+  group: windows-mcp
+  cancel-in-progress: false
+
+env:
+  HAS_OPENCODE_KEY: ${{ secrets.OPENCODE_API_KEY != '' && 'true' || 'false' }}
+  TASK: ${{ inputs.task }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Init summary
+        shell: pwsh
+        run: |
+          "mode=${{ inputs.smoke_mode }}" | Out-File -Encoding utf8 summary.txt
+          if ($env:TASK) { "task_chars=$($env:TASK.Length)" | Out-File -Append -Encoding utf8 summary.txt }
+
+      - name: Runner specs
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, OSArchitecture
+          "hostname=$env:COMPUTERNAME runner=$env:RUNNER_OS arch=$env:RUNNER_ARCH image=$env:ImageOS"
+          Get-CimInstance Win32_ComputerSystem | Format-List NumberOfLogicalProcessors, TotalPhysicalMemory
+          Get-PSDrive C -ErrorAction SilentlyContinue | Format-Table Name, Used, Free
+          "git=$(git --version 2>&1)"
+          "pwsh=$($PSVersionTable.PSVersion)"
+          "opencode_key_configured=$env:HAS_OPENCODE_KEY"
+
+      - name: Desktop screenshot (specs mode)
+        if: inputs.smoke_mode == 'specs'
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(5, 5)
+          Start-Sleep -Seconds 2
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          "screen=$($bounds.Width)x$($bounds.Height)"
+          $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+          $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+          $gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+          $bmp.Save("$PWD\desktop.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          "screenshot_bytes=$((Get-Item desktop.png).Length)"
+          if ((Get-Item desktop.png).Length -lt 5000) { throw "screenshot suspiciously small" }
+
+      - name: Build tools probe
+        if: inputs.smoke_mode == 'buildtools'
+        shell: pwsh
+        run: |
+          function Probe($label, $block) {
+            try { $v = (& $block 2>&1 | Select-Object -First 2) -join ' '; "$label=present $v"; "$label=present $v" | Out-File -Append -Encoding utf8 summary.txt }
+            catch { "$label=MISSING"; "$label=MISSING" | Out-File -Append -Encoding utf8 summary.txt }
+          }
+          Probe git { git --version }
+          Probe cmake { cmake --version }
+          Probe ninja { ninja --version }
+          Probe python { python --version }
+          Probe node { node --version }
+          Probe cl { cl 2>&1 | Select-Object -First 1 }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) { "vswhere=$(& $vswhere -latest -property installationVersion)"; & $vswhere -latest -property installationVersion | Out-File -Append -Encoding utf8 summary.txt }
+          else { "vswhere=MISSING" | Out-File -Append -Encoding utf8 summary.txt }
+          if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw "git missing - cannot assert buildtools" }
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) { throw "cmake missing - cannot assert buildtools" }
+          "RESULT buildtools=ok" | Out-File -Append -Encoding utf8 summary.txt
+
+      - name: Install pinned OpenCode and probe CLI/MCP
+        if: inputs.smoke_mode == 'opencode-install' || inputs.smoke_mode == 'opencode-run'
+        shell: pwsh
+        run: |
+          $version = 'v2.6.6'
+          $expected = '27c459b7507a9d1c9177130113ddfc030dd2002a6377492a619eb0d8719bed02'
+          $url = "https://github.com/anomalyco/opencode/releases/download/$version/opencode-windows-x64.zip"
+          "downloading $url"
+          Invoke-WebRequest -Uri $url -OutFile opencode.zip
+          $actual = (Get-FileHash opencode.zip -Algorithm SHA256).Hash.ToLower()
+          "sha256_expected=$expected"
+          "sha256_actual=$actual"
+          if ($actual -ne $expected) { throw "SHA256 mismatch for pinned OpenCode $version" }
+          "checksum=ok" | Out-File -Append -Encoding utf8 summary.txt
+          Expand-Archive opencode.zip -DestinationPath opencode-dist -Force
+          $exe = Get-ChildItem opencode-dist -Recurse -Filter 'opencode.exe' | Select-Object -First 1
+          if (-not $exe) { throw "opencode.exe not found in pinned zip" }
+          "exe=$($exe.FullName) bytes=$($exe.Length)"
+          $exe.FullName | Out-File -Encoding utf8 opencode-exe.txt
+          & $exe.FullName --version
+          & $exe.FullName --version | Out-File -Append -Encoding utf8 summary.txt
+          "RESULT opencode-install=ok" | Out-File -Append -Encoding utf8 summary.txt
+
+      - name: Probe OpenCode MCP subcommand (offline, empty config)
+        if: inputs.smoke_mode == 'opencode-install' || inputs.smoke_mode == 'opencode-run'
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $exe = Get-Content opencode-exe.txt | Select-Object -First 1
+          $cfg = Join-Path $PWD 'oc-config'; New-Item -ItemType Directory -Force $cfg | Out-Null
+          $env:OPENCODE_CONFIG_DIR = $cfg
+          $env:OPENCODE_DISABLE_AUTOUPDATE = 'true'
+          $help = (& $exe mcp --help 2>&1 | Out-String)
+          ($help -split "`n" | Select-Object -First 15) -join "`n"
+          if ($help -notmatch 'mcp') { throw "opencode mcp --help did not mention mcp" }
+          $list = (& $exe mcp list 2>&1 | Out-String)
+          ($list -split "`n" | Select-Object -First 15) -join "`n"
+          "mcp-probe=completed (see log; empty-config list may legitimately be empty)" | Out-File -Append -Encoding utf8 summary.txt
+
+      - name: Note when model key is absent (opencode-run)
+        if: inputs.smoke_mode == 'opencode-run' && env.HAS_OPENCODE_KEY != 'true'
+        shell: pwsh
+        run: |
+          "OPENCODE_API_KEY repo secret is not set; live agent call skipped by design." 
+          "RESULT opencode-run=skipped-no-key (install verified above)" | Out-File -Append -Encoding utf8 summary.txt
+
+      - name: Headless agent task (opencode-run, key present only)
+        if: inputs.smoke_mode == 'opencode-run' && env.HAS_OPENCODE_KEY == 'true'
+        shell: pwsh
+        timeout-minutes: 8
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          $exe = Get-Content opencode-exe.txt | Select-Object -First 1
+          if (-not $env:TASK) { throw "opencode-run requires non-empty task when a key is configured" }
+          # Task travels as an argv message from the environment (never
+          # interpolated into script text, never written to an artifact).
+          "running one headless opencode task (bounded by step timeout)"
+          & $exe run --archived $env:TASK 2>&1 | Tee-Object -FilePath opencode-run.log
+          if ($LASTEXITCODE -ne 0) { throw "opencode run exited $LASTEXITCODE (see opencode-run.log)" }
+          $outChars = (Get-Content opencode-run.log -Raw).Length
+          "agent_output_chars=$outChars"
+          "RESULT opencode-run=completed" | Out-File -Append -Encoding utf8 summary.txt
+
+      - name: Pikachu Windows build probe (pinned source, bounded)
+        if: inputs.smoke_mode == 'pikachu-probe'
+        shell: pwsh
+        timeout-minutes: 15
+        continue-on-error: true
+        run: |
+          # Upstream govijr/Pikachu v0.1.0 ships macOS/Linux binaries only
+          # (no Windows asset in the release). This probe clones the pinned
+          # tag and attempts a CMake configure (+ build if configure passes)
+          # on windows-latest/MSVC, reporting the outcome honestly. A probe
+          # failure is evidence about Windows readiness, not a silent pass:
+          # the summary line records configure/build results either way.
+          $tag = 'v0.1.0'
+          $pinned = '9d91a5a04737f13cc50fc5c3ba12f910f8f06eff'
+          git clone --depth 1 --branch $tag https://github.com/govijr/Pikachu pikachu-src 2>&1 | Tee-Object -FilePath pikachu-clone.log
+          if ($LASTEXITCODE -ne 0) { "RESULT pikachu-probe=clone-failed" | Out-File -Append -Encoding utf8 summary.txt; exit 0 }
+          $head = (git -C pikachu-src rev-parse HEAD).Trim()
+          "pikachu_head=$head pinned=$pinned"
+          "pikachu_head=$head" | Out-File -Append -Encoding utf8 summary.txt
+          if ($head -ne $pinned) { "RESULT pikachu-probe=pin-mismatch" | Out-File -Append -Encoding utf8 summary.txt; exit 0 }
+          cmake -S pikachu-src -B pikachu-build -DCMAKE_BUILD_TYPE=Release 2>&1 | Tee-Object -FilePath pikachu-configure.log
+          $cfgExit = $LASTEXITCODE
+          "configure_exit=$cfgExit"
+          if ($cfgExit -eq 0) {
+            "RESULT pikachu-probe=configure-ok" | Out-File -Append -Encoding utf8 summary.txt
+            cmake --build pikachu-build --config Release 2>&1 | Tee-Object -FilePath pikachu-build.log
+            $buildExit = $LASTEXITCODE
+            "build_exit=$buildExit"
+            if ($buildExit -eq 0 -and (Test-Path 'pikachu-build\Release\pikachu.exe')) {
+              & pikachu-build\Release\pikachu.exe --version 2>&1 | Tee-Object -FilePath pikachu-version.log
+              "RESULT pikachu-probe=build-ok" | Out-File -Append -Encoding utf8 summary.txt
+            } else {
+              "RESULT pikachu-probe=configure-ok-build-failed" | Out-File -Append -Encoding utf8 summary.txt
+            }
+          } else {
+            "RESULT pikachu-probe=configure-failed (see pikachu-configure.log)" | Out-File -Append -Encoding utf8 summary.txt
+          }
+
+      - name: Finalize summary
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Content summary.txt
+          "finished_utc=$([DateTime]::UtcNow.ToString('o'))" | Out-File -Append -Encoding utf8 summary.txt
+
+      - name: Upload smoke output artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-mcp-${{ inputs.smoke_mode }}-output
+          path: |
+            summary.txt
+            desktop.png
+            opencode-run.log
+            pikachu-clone.log
+            pikachu-configure.log
+            pikachu-build.log
+            pikachu-version.log
+          if-no-files-found: warn
