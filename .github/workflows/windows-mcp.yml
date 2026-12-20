@@ -185,7 +185,24 @@ jobs:
           "pikachu_head=$head pinned=$pinned"
           "pikachu_head=$head" | Out-File -Append -Encoding utf8 summary.txt
           if ($head -ne $pinned) { "RESULT pikachu-probe=pin-mismatch" | Out-File -Append -Encoding utf8 summary.txt; exit 0 }
-          cmake -S pikachu-src -B pikachu-build -DCMAKE_BUILD_TYPE=Release 2>&1 | Tee-Object -FilePath pikachu-configure.log
+          # Plain configure fails on windows-latest (no curl dev files:
+          # cmake/static.cmake find_package(CURL)). Provision curl via the
+          # runner image's vcpkg, then configure through its toolchain.
+          $toolchain = ''
+          $vcpkgCmd = Get-Command vcpkg -ErrorAction SilentlyContinue
+          if ($vcpkgCmd -and $env:VCPKG_ROOT) {
+            "vcpkg=$($vcpkgCmd.Source) root=$env:VCPKG_ROOT"
+            vcpkg install curl:x64-windows 2>&1 | Tee-Object -FilePath pikachu-vcpkg.log
+            "vcpkg_exit=$LASTEXITCODE"
+            if ($LASTEXITCODE -eq 0) { $toolchain = "$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" }
+          } else {
+            "vcpkg=unavailable on this runner; configuring without toolchain (expected curl failure)"
+          }
+          if ($toolchain) {
+            cmake -S pikachu-src -B pikachu-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$toolchain" 2>&1 | Tee-Object -FilePath pikachu-configure.log
+          } else {
+            cmake -S pikachu-src -B pikachu-build -DCMAKE_BUILD_TYPE=Release 2>&1 | Tee-Object -FilePath pikachu-configure.log
+          }
           $cfgExit = $LASTEXITCODE
           "configure_exit=$cfgExit"
           if ($cfgExit -eq 0) {
@@ -220,6 +237,7 @@ jobs:
             desktop.png
             opencode-run.log
             pikachu-clone.log
+            pikachu-vcpkg.log
             pikachu-configure.log
             pikachu-build.log
             pikachu-version.log
