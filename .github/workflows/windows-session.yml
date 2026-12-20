@@ -1,0 +1,87 @@
+name: Windows session bridge
+
+# Bounded interactive session on an ephemeral windows-latest runner,
+# driven outbound from the Mac win-mcp broker. The runner initiates all
+# connections (OIDC join, then poll/result over HTTPS via Tailscale
+# Funnel); nothing listens inbound, there is no SSH/RDP and no idle
+# keepalive: the broker-enforced idle/hard deadlines end the session
+# loop, after which the job finishes and GitHub reclaims the runner.
+# Normally dispatched only by the broker's session_start MCP tool.
+# Manual workflow_dispatch also works (join still requires a broker
+# session pre-registered for the run, so a manual run without one
+# exits immediately at join).
+
+on:
+  workflow_dispatch:
+    inputs:
+      agent:
+        description: Coding agent to install for session_agent calls
+        required: true
+        default: none
+        type: choice
+        options:
+          - none
+          - opencode
+      broker_url:
+        description: Broker base URL the runner polls (outbound HTTPS)
+        required: false
+        default: "https://lume-mac.tail813103.ts.net:10000"
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: windows-session
+  cancel-in-progress: false
+
+env:
+  BROKER_BASE_INPUT: ${{ inputs.broker_url }}
+
+jobs:
+  session:
+    runs-on: windows-latest
+    # Hard backstop ceiling only; the broker hard deadline (<=30 min
+    # from session_start) is authoritative and normally ends sooner.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Runner specs
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, OSArchitecture
+          "hostname=$env:COMPUTERNAME runner=$env:RUNNER_OS arch=$env:RUNNER_ARCH image=$env:ImageOS run_id=$env:GITHUB_RUN_ID"
+
+      - name: Install pinned OpenCode (agent sessions)
+        if: inputs.agent == 'opencode'
+        shell: pwsh
+        run: |
+          $version = 'v2.6.6'
+          $expected = '27c459b7507a9d1c9177130113ddfc030dd2002a6377492a619eb0d8719bed02'
+          $url = "https://github.com/anomalyco/opencode/releases/download/$version/opencode-windows-x64.zip"
+          Invoke-WebRequest -Uri $url -OutFile opencode.zip
+          $actual = (Get-FileHash opencode.zip -Algorithm SHA256).Hash.ToLower()
+          "sha256_expected=$expected"
+          "sha256_actual=$actual"
+          if ($actual -ne $expected) { throw "SHA256 mismatch for pinned OpenCode $version" }
+          Expand-Archive opencode.zip -DestinationPath opencode-dist -Force
+          $exe = Get-ChildItem opencode-dist -Recurse -Filter 'opencode.exe' | Select-Object -First 1
+          if (-not $exe) { throw "opencode.exe not found in pinned zip" }
+          $exe.FullName | Out-File -Encoding utf8 opencode-exe.txt
+          & $exe.FullName --version
+
+      - name: Session loop (outbound poll until finish/deadline)
+        shell: pwsh
+        env:
+          BROKER_BASE: ${{ inputs.broker_url }}
+        run: |
+          & "$PWD\scripts\session-agent.ps1" -BrokerBase $env:BROKER_BASE -Workspace $PWD.Path -SummaryPath "$PWD\summary-session.json"
+
+      - name: Upload session summary (counts only, no command contents)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-session-summary
+          path: summary-session.json
+          if-no-files-found: warn

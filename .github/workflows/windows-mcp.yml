@@ -23,6 +23,7 @@ on:
           - opencode-install
           - opencode-run
           - pikachu-probe
+          - pikachu-patch
       task:
         description: Optional bounded task text for agent modes (no credentials)
         required: false
@@ -229,6 +230,68 @@ jobs:
             "RESULT pikachu-probe=configure-failed (see pikachu-configure.log)" | Out-File -Append -Encoding utf8 summary.txt
           }
 
+      - name: Pikachu MSVC flag patch probe (bounded)
+        if: inputs.smoke_mode == 'pikachu-patch'
+        shell: pwsh
+        timeout-minutes: 14
+        continue-on-error: true
+        run: |
+          # Follow-up to pikachu-probe: with curl provisioned via vcpkg the
+          # upstream build fails immediately under MSVC with
+          # "error D8021: invalid numeric argument '/Wextra'" because
+          # CMakeLists.txt passes GCC-style warning flags. This probe
+          # applies the minimal flag mapping locally (throwaway clone, no
+          # upstream change) and rebuilds to surface the next layer:
+          # POSIX-only APIs, if any. Outcome is recorded either way.
+          $tag = 'v0.1.0'
+          $pinned = '9d91a5a04737f13cc50fc5c3ba12f910f8f06eff'
+          git clone --depth 1 --branch $tag https://github.com/govijr/Pikachu pikachu-src 2>&1 | Tee-Object -FilePath pikachu-clone.log
+          if ($LASTEXITCODE -ne 0) { "RESULT pikachu-patch=clone-failed" | Out-File -Append -Encoding utf8 summary.txt; exit 0 }
+          $head = (git -C pikachu-src rev-parse HEAD).Trim()
+          "pikachu_head=$head pinned=$pinned"
+          if ($head -ne $pinned) { "RESULT pikachu-patch=pin-mismatch" | Out-File -Append -Encoding utf8 summary.txt; exit 0 }
+          $cmakePath = 'pikachu-src\CMakeLists.txt'
+          $raw = Get-Content $cmakePath -Raw
+          $before = @{}
+          foreach ($tok in @('-Wall', '-Wextra', '-Wpedantic', '-Wno-missing-field-initializers', '-pthread', '-Werror')) {
+            $before[$tok] = ([regex]::Matches($raw, [regex]::Escape($tok))).Count
+          }
+          "flag_counts_before=$($before | ConvertTo-Json -Compress)" | Tee-Object -FilePath pikachu-patch.log
+          $patched = $raw `
+            -replace '-Wall -Wextra -Wpedantic -Wno-missing-field-initializers', '/W4' `
+            -replace '-Wall -Wextra -Wpedantic', '/W4' `
+            -replace '-Wextra', '' `
+            -replace '-Wpedantic', '' `
+            -replace '-Wno-missing-field-initializers', '' `
+            -replace '-Wall', '/W4'
+          Set-Content -Encoding utf8 $cmakePath $patched
+          git -C pikachu-src diff --stat 2>&1 | Tee-Object -Append -FilePath pikachu-patch.log
+          git -C pikachu-src diff 2>&1 | Select-Object -First 40 | Tee-Object -Append -FilePath pikachu-patch.log
+          $vcpkgExe = 'C:\vcpkg\vcpkg.exe'
+          $toolchain = ''
+          if (Test-Path $vcpkgExe) {
+            & $vcpkgExe install curl:x64-windows 2>&1 | Tee-Object -FilePath pikachu-vcpkg.log
+            if ($LASTEXITCODE -eq 0) { $toolchain = 'C:\vcpkg\scripts\buildsystems\vcpkg.cmake' }
+          }
+          if ($toolchain) {
+            cmake -S pikachu-src -B pikachu-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$toolchain" 2>&1 | Tee-Object -FilePath pikachu-configure.log
+          } else {
+            cmake -S pikachu-src -B pikachu-build -DCMAKE_BUILD_TYPE=Release 2>&1 | Tee-Object -FilePath pikachu-configure.log
+          }
+          if ($LASTEXITCODE -ne 0) { "RESULT pikachu-patch=configure-failed (see pikachu-configure.log)" | Out-File -Append -Encoding utf8 summary.txt; exit 0 }
+          "RESULT pikachu-patch=configure-ok" | Out-File -Append -Encoding utf8 summary.txt
+          cmake --build pikachu-build --config Release 2>&1 | Tee-Object -FilePath pikachu-build.log
+          $buildExit = $LASTEXITCODE
+          "build_exit=$buildExit"
+          if ($buildExit -eq 0 -and (Test-Path 'pikachu-build\Release\pikachu.exe')) {
+            & pikachu-build\Release\pikachu.exe --version 2>&1 | Tee-Object -FilePath pikachu-version.log
+            "RESULT pikachu-patch=build-ok" | Out-File -Append -Encoding utf8 summary.txt
+          } else {
+            $errs = Select-String -Path pikachu-build.log -Pattern 'error [A-Z][0-9]+' -ErrorAction SilentlyContinue | Select-Object -First 15 | ForEach-Object { $_.Line.Trim() }
+            $errs | Out-File -Encoding utf8 pikachu-patch.log -Append
+            "RESULT pikachu-patch=build-failed (first errors in pikachu-patch.log)" | Out-File -Append -Encoding utf8 summary.txt
+          }
+
       - name: Finalize summary
         if: always()
         shell: pwsh
@@ -250,4 +313,5 @@ jobs:
             pikachu-configure.log
             pikachu-build.log
             pikachu-version.log
+            pikachu-patch.log
           if-no-files-found: warn

@@ -40,5 +40,14 @@ runner and there is no arbitrary-shell tool.
   secret `OPENCODE_API_KEY`, skipped cleanly when unset), and
   `pikachu-probe` (pinned Pikachu v0.1.0 source build probe; upstream
   ships no Windows binary). Model keys belong in repo secrets only.
+- Bounded interactive sessions: the broker's `session_*` MCP tools
+  dispatch `.github/workflows/windows-session.yml`, whose runner polls
+  the broker outbound (OIDC-bound join, per-session short-lived token)
+  for sequential PowerShell exec, workspace file read/write,
+  screenshots, and OpenCode agent runs on the same runner — with idle
+  and hard deadlines, explicit finish/cancel, and no inbound ports.
+  Session transcripts stay between runner and broker; only a counts
+  summary is uploaded as an artifact. See
+  `scripts/session-agent.ps1`.
 
 MIT licensed.
