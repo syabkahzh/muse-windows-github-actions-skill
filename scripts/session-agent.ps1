@@ -98,7 +98,7 @@ function Invoke-BoundedProcess([string]$Exe, [string[]]$ArgList, [int]$TimeoutS,
     $outFile = Join-Path $env:RUNNER_TEMP "sess-$Tag-out.txt"
     $errFile = Join-Path $env:RUNNER_TEMP "sess-$Tag-err.txt"
     $p = Start-Process -FilePath $Exe -ArgumentList $ArgList -WorkingDirectory $WsFull `
-      -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru -WindowStyle Hidden -NoNewWindow
+      -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru -WindowStyle Hidden
     $exited = $p.WaitForExit($TimeoutS * 1000)
     if (-not $exited) {
       & taskkill.exe /PID $p.Id /T /F 2>$null | Out-Null
